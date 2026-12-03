@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1a2340">
+<title>Shuttle Smash — Badminton</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #10162b;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    overscroll-behavior: none;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    border-radius: 10px;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = 480, H = 854;
+  let scale = 1;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+    canvas.width = Math.round(W * scale * dpr);
+    canvas.height = Math.round(H * scale * dpr);
+    canvas.style.width = Math.round(W * scale) + "px";
+    canvas.style.height = Math.round(H * scale) + "px";
+    ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const CX = W / 2;
+  const NET_Y = 430;
+  const NET_CLEAR_H = 40;
+  const CX_MIN = 64, CX_MAX = W - 64;
+  const AI_Y = 195, PL_Y = 688;
+  const FLOOR_TOP = 158, FLOOR_BOT = 768;
+  const G_H = 1500;
+  const DRAG = 0.0026;
+  const WIN_SCORE = 11;
+
+  const COLORS = {
+    floorDark: "#20304f",
+    floorLight: "#26395e",
+    court: "#2e7d5b",
+    courtLine: "#eef4ea",
+    net: "#f2f2f2",
+    player: "#ff5d5d",
+    playerDark: "#d13f4a",
+    cpu: "#4da3ff",
+    cpuDark: "#2f6fc0",
+    shuttle: "#fff8ec",
+    cork: "#e8b04b",
+    text: "#f4f6ff"
+  };
+
+  const state = {
+    mode: "menu",
+    score: [0, 0],
+    server: 1,
+    lastHitter: 1,
+    hitCooldown: [0, 0],
+    serveTimer: 0,
+    pointTimer: 0,
+    message: "",
+    submessage: "",
+    shake: 0,
+    rallyHits: 0,
+    flash: 0
+  };
+
+  const player = { x: CX, y: PL_Y, tx: CX, reach: 62, speed: 560, swing: 0, swingDir: 1 };
+  const cpu = { x: CX, y: AI_Y, tx: CX, reach: 60, speed: 330, err: 0, swing: 0, swingDir: -1 };
+
+  const shuttle = {
+    x: CX, y: 600, h: 0,
+    vx: 0, vy: 0, vh: 0,
+    r: 9,
+    held: true,
+    trail: []
+  };
+
+  let particles = [];
+  let tapIntent = null;
+  let pointer = { down: false, sx: 0, sy: 0, t: 0, moved: false };
+
+  let audio = null;
+  function ensureAudio() {
+    if (!audio) {
+      try {
+        audio = new (window.AudioContext || window.webkitAudioContext)();
+      } catch (e) { audio = null; }
+    }
+    if (audio && audio.state === "suspended") audio.resume();
+  }
+
+  function beep(freq, dur, type, gain, slide) {
+    if (!audio) return;
+    const o = audio.createOscillator();
+    const g = audio.createGain();
+    o.type = type || "square";
+    o.frequency.setValueAtTime(freq, audio.currentTime);
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, audio.currentTime + dur);
+    g.gain.setValueAtTime(gain || 0.08, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g).connect(audio.destination);
+    o.start();
+    o.stop(audio.currentTime + dur);
+  }
+
+  function vibrate(ms) {
+    if (navigator.vibrate) navigator.vibrate(ms);
+  }
+
+  function spawnParticles(x, y, n, color, spread, up) {
+    for (let i = 0; i < n; i++) {
+      particles.push({
+        x, y,
+        vx: (Math.random() - 0.5) * spread,
+        vy: -Math.random() * (up || 120) - 20,
+        life: 0.4 + Math.random() * 0.3,
+        t: 0,
+        color
+      });
+    }
+  }
+
+  function resetShuttleAt(who) {
+    const holder = who === 1 ? player : cpu;
+    shuttle.x = holder.x;
+    shuttle.y = holder.y + (who === 1 ? -34 : 34);
+    shuttle.h = 52;
+    shuttle.vx = 0;
+    shuttle.vy = 0;
+    shuttle.vh = 0;
+    shuttle.held = true;
+    shuttle.trail.length = 0;
+    state.lastHitter = who;
+    state.rallyHits = 0;
+  }
+
+  function startMatch() {
+    state.score = [0, 0];
+    state.server = 1;
+    state.mode = "serve";
+    state.serveTimer = 0;
+    player.x = player.tx = CX;
+    cpu.x = cpu.tx = CX;
+    resetShuttleAt(1);
+    setMessage("", "");
+  }
+
+  function setMessage(msg, sub) {
+    state.message = msg;
+    state.submessage = sub;
+  }
+
+  function launch(fromX, fromY, fromH, targetX, targetY, apex, comp) {
+    const vh = Math.sqrt(2 * G_H * Math.max(apex, 30));
+    const tUp = vh / G_H;
+    const tDown = Math.sqrt(2 * (apex + Math.max(fromH, 0)) / G_H);
+    const T = Math.max(tUp + tDown, 0.18);
+    shuttle.x = fromX;
+    shuttle.y = fromY;
+    shuttle.h = fromH;
+    shuttle.vx = ((targetX - fromX) / T) * comp;
+    shuttle.vy = ((targetY - fromY) / T) * comp;
+    shuttle.vh = vh;
+    shuttle.held = false;
+  }
+
+  function smash(fromX, fromY, fromH, targetX, targetY) {
+    const T = 0.24;
+    shuttle.x = fromX;
+    shuttle.y = fromY;
+    shuttle.h = fromH;
+    shuttle.vx = clamp((targetX - fromX) / T, -1500, 1500);
+    shuttle.vy = clamp((targetY - fromY) / T, -1500, 1500);
+    shuttle.vh = -520;
+    shuttle.held = false;
+    state.shake = 10;
+    state.flash = 0.18;
+    beep(180, 0.14, "sawtooth", 0.14, 70);
+    vibrate(35);
+  }
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+  function doHit(who, kind, targetX, targetY) {
+    const p = who === 1 ? player : cpu;
+    p.swing = 0.22;
+    p.swingDir = who === 1 ? 1 : -1;
+    state.hitCooldown[who] = 0.45;
+    state.lastHitter = who;
+    state.rallyHits++;
+    const hx = p.x, hy = p.y + (who === 1 ? -40 : 40), hh = Math.max(shuttle.h, 14);
+    if (kind === "smash") {
+      smash(hx, hy, hh, targetX, targetY);
+      spawnParticles(hx, hy - hh * 0.55, 8, "#ffffff", 300, 60);
+    } else if (kind === "drive") {
+      launch(hx, hy, hh, targetX, targetY, 70, 1.45);
+      beep(520, 0.07, "square", 0.09);
+    } else {
+      launch(hx, hy, hh, targetX, targetY, 250, 1.3);
+      beep(420, 0.08, "square", 0.08);
+    }
+  }
+
+  function serve(who, targetX, targetY) {
+    const p = who === 1 ? player : cpu;
+    p.swing = 0.22;
+    p.swingDir = who === 1 ? 1 : -1;
+    state.lastHitter = who;
+    state.rallyHits = 1;
+    state.hitCooldown[who] = 0.4;
+    launch(shuttle.x, shuttle.y, shuttle.h, targetX, targetY, 230, 1.3);
+    beep(460, 0.09, "square", 0.09);
+    state.mode = "rally";
+  }
+
+  function endRally(winner, reason) {
+    state.score[winner]++;
+    state.mode = "point";
+    state.pointTimer = 1.5;
+    state.server = winner;
+    state.shake = Math.max(state.shake, 5);
+    const done = (state.score[winner] >= WIN_SCORE && state.score[winner] - state.score[1 - winner] >= 2);
+    if (done) {
+      state.mode = "over";
+      setMessage(winner === 1 ? "YOU WIN!" : "CPU WINS",
+        state.score[0] + " : " + state.score[1] + "  —  TAP FOR REMATCH");
+      beep(winner === 1 ? 660 : 220, 0.4, "triangle", 0.12, winner === 1 ? 990 : 110);
+      vibrate(winner === 1 ? [40, 60, 40] : 120);
+    } else {
+      setMessage("POINT!", reason + "   " + state.score[0] + " : " + state.score[1]);
+      beep(winner === 1 ? 700 : 260, 0.16, "triangle", 0.1);
+      vibrate(20);
+    }
+  }
+
+  function aimTargetFromTap(tx, ty, who) {
+    if (who === 1) {
+      if (ty > NET_Y - 40) {
+        ty = 230 + Math.random() * 110;
+        tx = clamp(tx, 110, W - 110);
+      }
+      return { x: clamp(tx, CX_MIN + 10, CX_MAX - 10), y: clamp(ty, FLOOR_TOP + 10, NET_Y - 25) };
+    }
+    return { x: clamp(tx, CX_MIN + 10, CX_MAX - 10), y: clamp(ty, NET_Y + 25, FLOOR_BOT - 10) };
+  }
+
+  function inReach(p, who) {
+    const dx = (shuttle.x - p.x) / (p.reach + shuttle.r);
+    const dy = (shuttle.y - p.y) / ((p.reach + shuttle.r) * 2.4);
+    const onSide = who === 1 ? shuttle.y > NET_Y - 10 : shuttle.y < NET_Y + 10;
+    return dx * dx + dy * dy < 1 && shuttle.h < 190 && onSide && shuttle.held === false;
+  }
+
+  function updatePlayer(dt) {
+    const dx = player.tx - player.x;
+    const step = player.speed * dt;
+    if (Math.abs(dx) > 4) player.x += clamp(dx, -step, step);
+    player.x = clamp(player.x, CX_MIN - 24, CX_MAX + 24);
+    if (player.swing > 0) player.swing -= dt;
+  }
+
+  function updateCpu(dt) {
+    let target;
+    if (state.mode === "rally" && !shuttle.held) {
+      const comingToCpu = shuttle.vy < 0 || shuttle.y < NET_Y;
+      if (comingToCpu) {
+        const t = clamp(Math.abs(shuttle.y - cpu.y) / (Math.abs(shuttle.vy) + 60), 0, 1.2);
+        target = shuttle.x + shuttle.vx * t * 0.7 + cpu.err;
+      } else {
+        target = CX + (player.x - CX) * 0.35;
+      }
+    } else {
+      target = CX + (player.x - CX) * 0.3;
+    }
+    cpu.tx = clamp(target, CX_MIN - 10, CX_MAX + 10);
+    const dx = cpu.tx - cpu.x;
+    const step = cpu.speed * dt;
+    if (Math.abs(dx) > 4) cpu.x += clamp(dx, -step, step);
+    if (cpu.swing > 0) cpu.swing -= dt;
+
+    if (state.mode === "rally" && state.hitCooldown[0] <= 0 && inReach(cpu, 0)) {
+      let kind, tx, ty;
+      if (shuttle.h > 125 && Math.random() < 0.45) {
+        kind = "smash";
+        tx = clamp(player.x + (Math.random() - 0.5) * 160, 120, W - 120);
+        ty = 640 + Math.random() * 90;
+      } else {
+        kind = shuttle.h < 70 ? "lift" : (Math.random() < 0.5 ? "drive" : "lift");
+        tx = 110 + Math.random() * (W - 220);
+        ty = 560 + Math.random() * 160;
+      }
+      doHit(0, kind, tx, ty);
+      beep(360, 0.07, "square", 0.07);
+    }
+  }
+
+  function tryPlayerAutoHit() {
+    if (state.mode !== "rally" || state.hitCooldown[1] > 0) return;
+    if (!inReach(player, 1)) return;
+    let kind, tx, ty;
+    if (tapIntent) {
+      const aim = aimTargetFromTap(tapIntent.x, tapIntent.y, 1);
+      tx = aim.x; ty = aim.y;
+      kind = shuttle.h > 130 ? "smash" : (shuttle.h < 80 ? "lift" : "drive");
+      tapIntent = null;
+    } else {
+      kind = shuttle.h > 130 ? "smash" : "lift";
+      tx = clamp(CX + (Math.random() - 0.5) * 240, 110, W - 110);
+      ty = 220 + Math.random() * 140;
+    }
+    doHit(1, kind, tx, ty);
+  }
+
+  function updateShuttle(dt) {
+    if (shuttle.held) {
+      const holder = state.lastHitter === 1 ? player : cpu;
+      shuttle.x = holder.x;
+      shuttle.y = holder.y + (state.lastHitter === 1 ? -34 : 34);
+      shuttle.h = 52;
+      return;
+    }
+    const sp = Math.hypot(shuttle.vx, shuttle.vy);
+    shuttle.vx -= DRAG * sp * shuttle.vx * dt;
+    shuttle.vy -= DRAG * sp * shuttle.vy * dt;
+    shuttle.vh -= G_H * dt;
+
+    const prevY = shuttle.y;
+    const prevH = shuttle.h;
+    shuttle.x += shuttle.vx * dt;
+    shuttle.y += shuttle.vy * dt;
+    shuttle.h += shuttle.vh * dt;
+
+    const crossedNet = (prevY - NET_Y) * (shuttle.y - NET_Y) < 0;
+    if (crossedNet && shuttle.h < NET_CLEAR_H) {
+      shuttle.y = prevY > NET_Y ? NET_Y + 6 : NET_Y - 6;
+      shuttle.vy *= -0.25;
+      shuttle.vx *= 0.35;
+      shuttle.vh = Math.max(shuttle.vh, -40);
+      beep(140, 0.1, "sawtooth", 0.1);
+      spawnParticles(shuttle.x, NET_Y, 5, "#cccccc", 160, 40);
+    }
+
+    shuttle.trail.push({ x: shuttle.x, y: shuttle.y, h: shuttle.h });
+    if (shuttle.trail.length > 11) shuttle.trail.shift();
+
+    if (shuttle.h <= 0 && state.mode === "rally") {
+      shuttle.h = 0;
+      shuttle.vx = 0;
+      shuttle.vy = 0;
+      const inX = shuttle.x >= CX_MIN - 6 && shuttle.x <= CX_MAX + 6;
+      const inY = shuttle.y >= FLOOR_TOP && shuttle.y <= FLOOR_BOT;
+      const onCpuSide = shuttle.y < NET_Y;
+      spawnParticles(shuttle.x, shuttle.y, 10, "#dfe6f5", 220, 90);
+      beep(200, 0.1, "sine", 0.08);
+      if (!inX || !inY) {
+        endRally(1 - state.lastHitter, "OUT!");
+      } else if (onCpuSide) {
+        endRally(1, "GOOD SHOT");
+      } else {
+        endRally(0, "CPU SCORES");
+      }
+    }
+    if (shuttle.x < 8 || shuttle.x > W - 8) {
+      shuttle.vx *= -0.4;
+      shuttle.x = clamp(shuttle.x, 8, W - 8);
+    }
+  }
+
+  function update(dt) {
+    if (state.hitCooldown[0] > 0) state.hitCooldown[0] -= dt;
+    if (state.hitCooldown[1] > 0) state.hitCooldown[1] -= dt;
+    if (state.shake > 0) state.shake = Math.max(0, state.shake - 40 * dt);
+    if (state.flash > 0) state.flash = Math.max(0, state.flash - dt);
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.t += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 500 * dt;
+      if (p.t > p.life) particles.splice(i, 1);
+    }
+
+    if (state.mode === "serve") {
+      updatePlayer(dt);
+      updateCpu(dt);
+      updateShuttle(dt);
+      if (state.server === 0) {
+        state.serveTimer += dt;
+        if (state.serveTimer > 1.0) {
+          state.serveTimer = 0;
+          cpu.err = (Math.random() - 0.5) * 50;
+          serve(0, 120 + Math.random() * (W - 240), 580 + Math.random() * 150);
+        }
+      }
+      return;
+    }
+
+    if (state.mode === "rally") {
+      updatePlayer(dt);
+      updateCpu(dt);
+      tryPlayerAutoHit();
+      updateShuttle(dt);
+      return;
+    }
+
+    if (state.mode === "point") {
+      state.pointTimer -= dt;
+      if (state.pointTimer <= 0) {
+        state.mode = "serve";
+        state.serveTimer = 0;
+        player.tx = CX;
+        cpu.err = 0;
+        resetShuttleAt(state.server);
+        setMessage(state.server === 1 ? "YOUR SERVE" : "", "TAP TO SERVE");
+      }
+      return;
+    }
+  }
+
+  function drawCourt() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#1b2440");
+    g.addColorStop(1, "#141b31");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = COLORS.floorDark;
+    ctx.fillRect(0, FLOOR_TOP - 34, W, FLOOR_BOT - FLOOR_TOP + 68);
+    ctx.fillStyle = COLORS.floorLight;
+    ctx.fillRect(0, FLOOR_TOP - 34, W, 26);
+    ctx.fillRect(0, FLOOR_BOT + 8, W, 26);
+
+    ctx.fillStyle = COLORS.court;
+    ctx.fillRect(CX_MIN - 14, FLOOR_TOP, CX_MAX - CX_MIN + 28, FLOOR_BOT - FLOOR_TOP);
+    ctx.fillStyle = "rgba(0,0,0,0.12)";
+    ctx.fillRect(CX_MIN - 14, FLOOR_TOP, (CX_MAX - CX_MIN + 28) / 2, FLOOR_BOT - FLOOR_TOP);
+    ctx.fillRect(CX_MIN - 14, FLOOR_TOP, CX_MAX - CX_MIN + 28, (FLOOR_BOT - FLOOR_TOP) / 2);
+
+    ctx.strokeStyle = COLORS.courtLine;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(CX_MIN, FLOOR_TOP + 6, CX_MAX - CX_MIN, FLOOR_BOT - FLOOR_TOP - 6);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(CX_MIN, NET_Y - 90);
+    ctx.lineTo(CX_MAX, NET_Y - 90);
+    ctx.moveTo(CX_MIN, NET_Y + 90);
+    ctx.lineTo(CX_MAX, NET_Y + 90);
+    ctx.stroke();
+  }
+
+  function drawNet() {
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillRect(24, NET_Y - 4, W - 48, 16);
+    ctx.fillStyle = "#39456b";
+    ctx.fillRect(18, NET_Y - 12, 12, 26);
+    ctx.fillRect(W - 30, NET_Y - 12, 12, 26);
+    ctx.fillStyle = COLORS.net;
+    ctx.fillRect(24, NET_Y - 3, W - 48, 10);
+    ctx.fillStyle = "#d84a4a";
+    ctx.fillRect(24, NET_Y - 6, W - 48, 5);
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 1;
+    for (let x = 28; x < W - 26; x += 9) {
+      ctx.beginPath();
+      ctx.moveTo(x, NET_Y + 7);
+      ctx.lineTo(x + 4, NET_Y - 3);
+      ctx.stroke();
+    }
+  }
+
+  function drawCharacter(p, color, dark, who) {
+    const r = 20;
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y + 8, 22, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const bounce = p.swing > 0 ? Math.sin(p.swing * 28) * 3 : 0;
+    const bodyY = p.y - 26 + bounce;
+
+    ctx.fillStyle = dark;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y - 8, 12, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.ellipse(p.x, bodyY, r, r * 1.15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#ffe3c4";
+    ctx.beginPath();
+    ctx.arc(p.x, bodyY - 22, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#2b2b3a";
+    ctx.beginPath();
+    ctx.arc(p.x - 4.5, bodyY - 24, 2.1, 0, Math.PI * 2);
+    ctx.arc(p.x + 4.5, bodyY - 24, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    const racketSide = who === 1 ? 1 : -1;
+    const swingPhase = p.swing > 0 ? (0.22 - p.swing) / 0.22 : 1;
+    const ang = (who === 1 ? -0.7 : 2.44) + (p.swing > 0 ? swingPhase * 1.5 * racketSide : 0);
+    const hx = p.x + racketSide * (20 + swingPhase * 8);
+    const hy = bodyY + 4 - (p.swing > 0 ? 6 : 0);
+    ctx.strokeStyle = "#e8e8f2";
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    const rx = hx + Math.cos(ang) * 26;
+    const ry = hy + Math.sin(ang) * 26;
+    ctx.lineTo(rx, ry);
+    ctx.stroke();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(rx + Math.cos(ang) * 10, ry + Math.sin(ang) * 10, 9, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  function drawShuttle() {
+    if (state.mode === "over") return;
+    const sy = shuttle.y - shuttle.h * 0.55;
+    const s = 1 + shuttle.h * 0.0012;
+
+    for (let i = 0; i < shuttle.trail.length; i++) {
+      const t = shuttle.trail[i];
+      const a = (i / shuttle.trail.length) * 0.28;
+      ctx.fillStyle = "rgba(255,248,236," + a.toFixed(3) + ")";
+      ctx.beginPath();
+      ctx.arc(t.x, t.y - t.h * 0.55, 3 + i * 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = "rgba(0,0,0," + (0.32 - Math.min(shuttle.h * 0.0009, 0.24)).toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.ellipse(shuttle.x, shuttle.y, 8 * (1 - Math.min(shuttle.h * 0.001, 0.6)), 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const vx = shuttle.held ? 0 : shuttle.vx;
+    const vyScreen = shuttle.held ? 0 : shuttle.vy - shuttle.vh * 0.55;
+    const ang = shuttle.held ? (state.lastHitter === 1 ? -0.5 : 2.6) : Math.atan2(vyScreen, vx);
+
+    ctx.save();
+    ctx.translate(shuttle.x, sy);
+    ctx.rotate(shuttle.held ? (state.lastHitter === 1 ? -0.5 : 2.6) : ang);
+    ctx.scale(s, s);
+    ctx.fillStyle = COLORS.shuttle;
+    ctx.beginPath();
+    ctx.moveTo(0, -4);
+    ctx.lineTo(5.5, 12);
+    ctx.lineTo(-5.5, 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#c9d4e8";
+    ctx.beginPath();
+    ctx.moveTo(-5.5, 12);
+    ctx.lineTo(5.5, 12);
+    ctx.lineTo(4, 8);
+    ctx.lineTo(-4, 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = COLORS.cork;
+    ctx.beginPath();
+    ctx.arc(0, -5, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      const a = 1 - p.t / p.life;
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHud() {
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(10,14,28,0.75)";
+    roundRect(CX - 118, 22, 236, 66, 14);
+    ctx.fill();
+    ctx.fillStyle = COLORS.cpu;
+    ctx.font = "bold 13px system-ui, sans-serif";
+    ctx.fillText("CPU", CX - 78, 44);
+    ctx.fillStyle = COLORS.player;
+    ctx.fillText("YOU", CX + 78, 44);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = "bold 34px system-ui, sans-serif";
+    ctx.fillText(state.score[0], CX - 78, 76);
+    ctx.fillText(state.score[1], CX + 78, 76);
+    ctx.fillStyle = "rgba(244,246,255,0.5)";
+    ctx.font = "bold 20px system-ui, sans-serif";
+    ctx.fillText(":", CX, 72);
+
+    if (state.rallyHits > 3 && state.mode === "rally") {
+      ctx.font = "bold 13px system-ui, sans-serif";
+      ctx.fillStyle = "rgba(244,246,255,0.6)";
+      ctx.fillText("RALLY x" + state.rallyHits, CX, 108);
+    }
+
+    if (state.message || state.submessage) {
+      ctx.fillStyle = "rgba(10,14,28,0.72)";
+      roundRect(CX - 150, H / 2 - 66, 300, 92, 16);
+      ctx.fill();
+      ctx.fillStyle = COLORS.text;
+      ctx.font = "bold 30px system-ui, sans-serif";
+      ctx.fillText(state.message, CX, H / 2 - 24);
+      ctx.font = "bold 15px system-ui, sans-serif";
+      ctx.fillStyle = "rgba(244,246,255,0.75)";
+      ctx.fillText(state.submessage, CX, H / 2 + 6);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawMenu() {
+    ctx.fillStyle = "rgba(10,14,28,0.55)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = COLORS.shuttle;
+    ctx.font = "bold 46px system-ui, sans-serif";
+    ctx.fillText("SHUTTLE", CX, H / 2 - 130);
+    ctx.fillStyle = COLORS.cork;
+    ctx.fillText("SMASH", CX, H / 2 - 78);
+    ctx.fillStyle = "rgba(244,246,255,0.85)";
+    ctx.font = "bold 16px system-ui, sans-serif";
+    ctx.fillText("Drag to move  •  Tap where to aim", CX, H / 2 - 20);
+    ctx.fillText("Tap high for a SMASH", CX, H / 2 + 8);
+    ctx.fillText("First to " + WIN_SCORE + " wins", CX, H / 2 + 36);
+
+    const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 300);
+    ctx.fillStyle = "rgba(255,255,255," + pulse.toFixed(2) + ")";
+    ctx.font = "bold 22px system-ui, sans-serif";
+    ctx.fillText("TAP TO START", CX, H / 2 + 110);
+  }
+
+  function render() {
+    ctx.save();
+    if (state.shake > 0) {
+      ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+    }
+    drawCourt();
+    drawParticles();
+    if (state.mode !== "menu") {
+      drawCharacter(cpu, COLORS.cpu, COLORS.cpuDark, 0);
+      drawNet();
+      drawCharacter(player, COLORS.player, COLORS.playerDark, 1);
+      drawShuttle();
+      drawHud();
+      if (state.mode === "serve" && state.server === 1) {
+        const pulse = 0.55 + 0.45 * Math.sin(performance.now() / 260);
+        ctx.textAlign = "center";
+        ctx.fillStyle = "rgba(255,255,255," + pulse.toFixed(2) + ")";
+        ctx.font = "bold 18px system-ui, sans-serif";
+        ctx.fillText("TAP TO SERVE", CX, NET_Y + 210);
+      }
+    } else {
+      drawCharacter(cpu, COLORS.cpu, COLORS.cpuDark, 0);
+      drawNet();
+      drawCharacter(player, COLORS.player, COLORS.playerDark, 1);
+      drawShuttle();
+      drawMenu();
+    }
+    if (state.flash > 0) {
+      ctx.fillStyle = "rgba(255,255,255," + (state.flash * 1.2).toFixed(2) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+    ctx.restore();
+  }
+
+  function screenToGame(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left) / scale,
+      y: (clientY - rect.top) / scale
+    };
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const pt = screenToGame(e.clientX, e.clientY);
+    pointer.down = true;
+    pointer.sx = pt.x;
+    pointer.sy = pt.y;
+    pointer.t = performance.now();
+    pointer.moved = false;
+
+    if (state.mode === "menu") {
+      startMatch();
+      return;
+    }
+    if (state.mode === "over") {
+      startMatch();
+      return;
+    }
+    if (state.mode === "serve" && state.server === 1) {
+      const aim = aimTargetFromTap(pt.x, pt.y, 1);
+      serve(1, aim.x, aim.y);
+      return;
+    }
+    player.tx = pt.x;
+  }, { passive: false });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!pointer.down) return;
+    e.preventDefault();
+    const pt = screenToGame(e.clientX, e.clientY);
+    if (Math.hypot(pt.x - pointer.sx, pt.y - pointer.sy) > 14) pointer.moved = true;
+    player.tx = pt.x;
+  }, { passive: false });
+
+  canvas.addEventListener("pointerup", (e) => {
+    e.preventDefault();
+    if (!pointer.down) return;
+    pointer.down = false;
+    const dur = performance.now() - pointer.t;
+    if (dur < 260 && !pointer.moved) {
+      const pt = screenToGame(e.clientX, e.clientY);
+      tapIntent = { x: pt.x, y: pt.y, t: performance.now() };
+    }
+  }, { passive: false });
+
+  canvas.addEventListener("pointercancel", () => {
+    pointer.down = false;
+  });
+
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 30);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
